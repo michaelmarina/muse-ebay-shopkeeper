@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""eBay seller CLI (muse-ebay-shopkeeper).
+
+Talks to eBay's Modernized Sell REST APIs using the stored `custom.ebay`
+OAuth credential via authd surrogates (see dynamic_credentials.py).
+Never prints raw credentials.
+
+Account-specific values (seller policy IDs, merchant location key) come
+from the listing draft JSON when present, and otherwise from a local
+`config.json` sitting next to this script (see setup/config.example.json
+in the muse-ebay-shopkeeper repo). config.json is gitignored: it is the
+one place your own account values live.
+"""
+import argparse
+import json
+import mimetypes
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dynamic_credentials import (
+    DynamicCredentialError,
+    add_surrogate_to_request,
+)
+
+CREDENTIAL = "custom.ebay"
+HOSTS = ["api.ebay.com", "apim.ebay.com"]
+BASE = "https://api.ebay.com"
+MEDIA_BASE = "https://apim.ebay.com"
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+
+
+def load_config(strict=False):
+    """Read config.json next to this script. Returns {} when absent."""
+    if not os.path.exists(CONFIG_PATH):
+        if strict:
+            raise SystemExit(
+                f"config error: {CONFIG_PATH} not found. Copy "
+                "setup/config.example.json to config.json next to the ebay "
+                "CLI and fill in your own policy IDs and location key."
+            )
+        return {}
+    try:
+        with open(CONFIG_PATH) as f:
+            return json.load(f)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"config error: {CONFIG_PATH} is not valid JSON: {e}")
+
+
+_CONFIG = load_config()
+MARKETPLACE = _CONFIG.get("marketplace_id", "EBAY_US")
+
+
+def api(method, path, body=None, params=None, base=BASE):
+    url = base + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json")
+    req.add_header("Content-Language", "en-US")
+    add_surrogate_to_request(
+        req, CREDENTIAL, entry_name="access_token", allowed_hosts=HOSTS
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"eBay API {e.code} on {method} {path}: {detail[:1000]}")
+
+
+def cmd_check(_args):
+    """Verify the token works (read-only): list fulfillment policies."""
+    out = api(
+        "GET",
+        "/sell/account/v1/fulfillment_policy",
+        params={"marketplace_id": MARKETPLACE},
+    )
+    policies = out.get("fulfillmentPolicies", [])
+    print(f"OK - token works. {len(policies)} fulfillment polic(ies) on {MARKETPLACE}.")
+    for p in policies:
+        print(f"  - {p.get('name')}  id={p.get('fulfillmentPolicyId')}")
+
+
+def cmd_policies(_args):
+    for kind in ("fulfillment_policy", "payment_policy", "return_policy"):
+        out = api(
+            "GET", f"/sell/account/v1/{kind}", params={"marketplace_id": MARKETPLACE}
+        )
+        key = [k for k in out if k.endswith("Policies") or k.endswith("policies")]
+        items = out.get(key[0], []) if key else []
+        print(f"== {kind} ==")
+        for it in items:
+            pid = it.get("fulfillmentPolicyId") or it.get("paymentPolicyId") or it.get(
+                "returnPolicyId"
+            )
+            print(f"  - {it.get('name')}  id={pid}")
+
+
+def cmd_inventory_list(args):
+    out = api(
+        "GET",
+        "/sell/inventory/v1/inventory_item",
+        params={"limit": args.limit, "offset": 0},
+    )
+    items = out.get("inventoryItems", [])
+    print(f"{len(items)} inventory item(s) (total {out.get('total', '?')})")
+    for it in items:
+        avail = (it.get("availability") or {}).get("shipToLocationAvailability") or {}
+        print(f"  - sku={it.get('sku')} qty={avail.get('quantity')}")
+
+
+def cmd_offers(args):
+    # eBay's getOffers 400s without a sku filter on some accounts (errorId
+    # 25707, misleadingly worded as an invalid-SKU error), so a general
+    # listing iterates the inventory SKUs and queries offers per SKU.
+    if args.sku:
+        skus = [args.sku]
+    else:
+        inv = api(
+            "GET",
+            "/sell/inventory/v1/inventory_item",
+            params={"limit": 100, "offset": 0},
+        )
+        skus = [it.get("sku") for it in inv.get("inventoryItems", [])
+                if it.get("sku")]
+    offers = []
+    for sku in skus:
+        out = api("GET", "/sell/inventory/v1/offer",
+                  params={"sku": sku, "limit": args.limit})
+        offers.extend(out.get("offers", []))
+    print(f"{len(offers)} offer(s)")
+    for o in offers:
+        price = (o.get("pricingSummary") or {}).get("price") or {}
+        print(
+            f"  - offerId={o.get('offerId')} sku={o.get('sku')} "
+            f"status={o.get('status')} price={price.get('value')} {price.get('currency')} "
+            f"listingId={(o.get('listing') or {}).get('listingId')}"
+        )
+
+
+def cmd_orders(_args):
+    """List recent orders (sales) from the Fulfillment API."""
+    out = api("GET", "/sell/fulfillment/v1/order", params={"limit": 50})
+    orders = out.get("orders", [])
+    print(f"{len(orders)} order(s), total={out.get('total')}")
+    for o in orders:
+        buyer = (o.get("buyer") or {}).get("username", "?")
+        total = (o.get("pricingSummary") or {}).get("total") or {}
+        items = []
+        for li in o.get("lineItems", []):
+            items.append(f"{li.get('title', '?')} x{li.get('quantity', 1)}")
+        ship = ""
+        try:
+            addr = o["fulfillmentStartInstructions"][0]["shippingStep"]["shipTo"]
+            c = addr["contactAddress"]
+            ship = f" ship-to {c.get('city', '')}, {c.get('stateOrProvince', '')}"
+        except Exception:
+            pass
+        print(f"  - orderId={o.get('orderId')} created={o.get('creationDate')} "
+              f"status={o.get('orderFulfillmentStatus')} buyer={buyer} "
+              f"total={total.get('value')} {total.get('currency', '')}{ship} "
+              f"items={'; '.join(items)}")
+
+
+def cmd_offer_get(args):
+    out = api("GET", f"/sell/inventory/v1/offer/{args.offer_id}")
+    print(json.dumps(out, indent=2)[:3000])
+
+
+def cmd_offer_publish(args):
+    out = api("POST", f"/sell/inventory/v1/offer/{args.offer_id}/publish")
+    print(json.dumps(out, indent=2))
+
+
+def cmd_offer_withdraw(args):
+    out = api("POST", f"/sell/inventory/v1/offer/{args.offer_id}/withdraw")
+    print(json.dumps(out, indent=2))
+
+
+def cmd_category_suggest(args):
+    out = api(
+        "GET",
+        "/commerce/taxonomy/v1/category_tree/0/get_category_suggestions",
+        params={"q": args.query},
+    )
+    for s in out.get("categorySuggestions", [])[:10]:
+        c = s.get("category", {})
+        print(f"  - {c.get('categoryId')}: {c.get('categoryName')}")
+
+
+def cmd_image_upload(args):
+    """Upload one photo to eBay Picture Services via the Media API.
+
+    POSTs the file to create_image_from_file, then resolves the returned
+    image_id with getImage and prints the EPS image URL, ready to paste
+    into a draft's image_urls. The image is NOT attached to any listing.
+    """
+    path = args.file
+    if not os.path.isfile(path):
+        raise SystemExit(f"image-upload: no such file: {path}")
+    with open(path, "rb") as f:
+        payload = f.read()
+    filename = os.path.basename(path).replace('"', "_")
+    ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    boundary = "----shopkeeper" + uuid.uuid4().hex
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
+        f"Content-Type: {ctype}\r\n\r\n"
+    ).encode("utf-8") + payload + f"\r\n--{boundary}--\r\n".encode("utf-8")
+    url = MEDIA_BASE + "/commerce/media/v1_beta/image/create_image_from_file"
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    add_surrogate_to_request(
+        req, CREDENTIAL, entry_name="access_token", allowed_hosts=HOSTS
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            status = resp.status
+            location = resp.headers.get("Location", "")
+            resp.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"eBay Media API {e.code} on image upload: {detail[:1000]}")
+    image_id = location.rstrip("/").rsplit("/", 1)[-1] if location else ""
+    if not image_id:
+        raise SystemExit(
+            f"image upload returned no Location header (HTTP {status}); "
+            "cannot resolve the image_id"
+        )
+    out = api("GET", f"/commerce/media/v1_beta/image/{image_id}", base=MEDIA_BASE)
+    print(f"image_id: {image_id}")
+    print(f"image_url: {out.get('imageUrl')}")
+    print("Add image_url to your draft's image_urls list.")
+
+
+def cmd_location_create(args):
+    """Create an inventory location (SETUP.md step 5).
+
+    POST /sell/inventory/v1/location/{merchantLocationKey}. Publishing
+    requires an existing, ENABLED location; see docs/QUIRKS.md.
+    """
+    address = {
+        "addressLine1": args.address_line1,
+        "city": args.city,
+        "stateOrProvince": args.state,
+        "postalCode": args.postal_code,
+        "country": args.country,
+    }
+    if args.address_line2:
+        address["addressLine2"] = args.address_line2
+    body = {
+        "location": {"address": address},
+        "name": args.name,
+        "merchantLocationStatus": "ENABLED",
+        "locationTypes": ["WAREHOUSE"],
+    }
+    if args.phone:
+        body["location"]["phone"] = args.phone
+    path = f"/sell/inventory/v1/location/{args.key}"
+    if args.dry_run:
+        print(json.dumps({"POST": path, "body": body}, indent=2))
+        return
+    api("POST", path, body=body)
+    print(f"location created: {args.key} (name={args.name}, status=ENABLED)")
+
+
+def cmd_offer_update(args):
+    """Update a live offer's price and/or Best Offer thresholds.
+
+    GETs the offer, merges the requested changes, and PUTs the full
+    offer back (updateOffer). api() already sends the Content-Language
+    header updateOffer requires; see docs/QUIRKS.md.
+    """
+    if (args.price is None and args.auto_accept_price is None
+            and args.auto_decline_price is None):
+        raise SystemExit(
+            "offer-update: pass at least one of --price, "
+            "--auto-accept-price, or --auto-decline-price"
+        )
+    offer = api("GET", f"/sell/inventory/v1/offer/{args.offer_id}")
+    currency = ((offer.get("pricingSummary") or {}).get("price") or {}).get(
+        "currency", "USD")
+    if args.price is not None:
+        offer.setdefault("pricingSummary", {})["price"] = {
+            "currency": currency,
+            "value": args.price,
+        }
+    if args.auto_accept_price is not None or args.auto_decline_price is not None:
+        terms = (offer.setdefault("listingPolicies", {})
+                 .setdefault("bestOfferTerms", {}))
+        terms["bestOfferEnabled"] = True
+        if args.auto_accept_price is not None:
+            terms["autoAcceptPrice"] = {
+                "currency": currency,
+                "value": args.auto_accept_price,
+            }
+        if args.auto_decline_price is not None:
+            terms["autoDeclinePrice"] = {
+                "currency": currency,
+                "value": args.auto_decline_price,
+            }
+    path = f"/sell/inventory/v1/offer/{args.offer_id}"
+    if args.dry_run:
+        print(json.dumps({"PUT": path, "body": offer}, indent=2))
+        return
+    api("PUT", path, body=offer)
+    print(f"offer updated: {args.offer_id}")
+
+
+def cmd_category_aspects(args):
+    """List a category's item specifics and which ones are required.
+
+    Fetch these before drafting: publishing without a required aspect
+    fails one missing aspect at a time (see docs/QUIRKS.md).
+    """
+    out = api(
+        "GET",
+        "/commerce/taxonomy/v1/category_tree/0/get_item_aspects_for_category",
+        params={"category_id": args.category_id},
+    )
+    aspects = out.get("aspects", [])
+    print(f"{len(aspects)} aspect(s) for category {args.category_id}")
+    for a in aspects:
+        constraint = a.get("aspectConstraint") or {}
+        required = bool(constraint.get("aspectRequired"))
+        print(f"  - {a.get('localizedAspectName')}"
+              f"  required={'yes' if required else 'no'}")
+
+
+def cmd_listing_create(args):
+    try:
+        with open(args.file) as f:
+            d = json.load(f)
+    except OSError as e:
+        raise SystemExit(
+            f"listing-create: cannot read draft file {args.file}: "
+            f"{e.strerror or e}. Check the path (run from the repo root "
+            "if it is relative) and try again."
+        )
+    except json.JSONDecodeError as e:
+        raise SystemExit(
+            f"listing-create: draft file {args.file} is not valid JSON: {e}"
+        )
+    cfg = load_config()
+    sku = d["sku"]
+    qty = int(d.get("quantity", 1))
+
+    def pick(field, label):
+        """Draft value wins; config.json is the fallback; else a clear error."""
+        value = d.get(field) or cfg.get(field)
+        if not value:
+            raise SystemExit(
+                f"listing-create: missing {label}. Set \"{field}\" in the "
+                f"draft JSON or in {CONFIG_PATH} (see "
+                "setup/config.example.json). Run `ebay policies` to list "
+                "your policy IDs."
+            )
+        return value
+
+    fulfillment_policy_id = pick("fulfillment_policy_id", "fulfillment policy ID")
+    payment_policy_id = pick("payment_policy_id", "payment policy ID")
+    return_policy_id = pick("return_policy_id", "return policy ID")
+    merchant_location_key = pick("merchant_location_key", "merchant location key")
+    currency = d.get("currency") or cfg.get("currency", "USD")
+
+    item_body = {
+        "availability": {"shipToLocationAvailability": {"quantity": qty}},
+        "condition": d.get("condition", "USED_EXCELLENT"),
+        "product": {"title": d["title"], "description": d["description"]},
+    }
+    if d.get("condition_description"):
+        item_body["conditionDescription"] = d["condition_description"]
+    if d.get("image_urls"):
+        item_body["product"]["imageUrls"] = d["image_urls"]
+    if d.get("aspects"):
+        item_body["product"]["aspects"] = d["aspects"]
+    if d.get("package_weight_lbs"):
+        item_body["packageWeightAndSize"] = {
+            "weight": {"value": d["package_weight_lbs"], "unit": "POUND"}
+        }
+    if args.dry_run:
+        print(json.dumps({"PUT": f"/sell/inventory/v1/inventory_item/{sku}",
+                           "body": item_body}, indent=2))
+    else:
+        api("PUT", f"/sell/inventory/v1/inventory_item/{sku}", body=item_body)
+        print(f"inventory item upserted: {sku}")
+
+    offer_body = {
+        "sku": sku,
+        "marketplaceId": MARKETPLACE,
+        "format": "FIXED_PRICE",
+        "availableQuantity": qty,
+        "categoryId": d["category_id"],
+        "listingDescription": d["description"],
+        "pricingSummary": {
+            "price": {"currency": currency, "value": d["price"]}
+        },
+        "listingPolicies": {
+            "fulfillmentPolicyId": fulfillment_policy_id,
+            "paymentPolicyId": payment_policy_id,
+            "returnPolicyId": return_policy_id,
+        },
+        "quantityLimitPerBuyer": 1,
+        "includeCatalogProduct": False,
+    }
+    if merchant_location_key:
+        offer_body["merchantLocationKey"] = merchant_location_key
+    if d.get("best_offer_enabled"):
+        terms = {"bestOfferEnabled": True}
+        if d.get("auto_decline_price"):
+            terms["autoDeclinePrice"] = {
+                "currency": currency,
+                "value": d["auto_decline_price"],
+            }
+        if d.get("auto_accept_price"):
+            terms["autoAcceptPrice"] = {
+                "currency": currency,
+                "value": d["auto_accept_price"],
+            }
+        offer_body["listingPolicies"]["bestOfferTerms"] = terms
+    if args.dry_run:
+        print(json.dumps({"POST": "/sell/inventory/v1/offer", "body": offer_body},
+                         indent=2))
+        return
+    offer = api("POST", "/sell/inventory/v1/offer", body=offer_body)
+    offer_id = offer.get("offerId")
+    print(f"offer created: {offer_id}")
+    if args.publish:
+        pub = api("POST", f"/sell/inventory/v1/offer/{offer_id}/publish")
+        print(f"published: listingId={pub.get('listingId')}")
+    else:
+        print("not published (pass --publish to go live)")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ebay", description="eBay seller CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("check", help="verify the OAuth token (read-only)")
+
+    sub.add_parser("policies", help="list fulfillment/payment/return policies")
+
+    sub.add_parser("orders", help="list recent orders (sales)")
+    sub.choices["orders"].set_defaults(func=cmd_orders)
+
+    li = sub.add_parser("inventory", help="inventory items")
+    li_sub = li.add_subparsers(dest="inv_cmd", required=True)
+    li_list = li_sub.add_parser("list")
+    li_list.add_argument("--limit", type=int, default=25)
+    li_list.set_defaults(func=cmd_inventory_list)
+
+    off = sub.add_parser("offers", help="list offers")
+    off.add_argument("--sku")
+    off.add_argument("--limit", type=int, default=25)
+    off.set_defaults(func=cmd_offers)
+
+    og = sub.add_parser("offer-get", help="show one offer")
+    og.add_argument("offer_id")
+    og.set_defaults(func=cmd_offer_get)
+
+    ou = sub.add_parser(
+        "offer-update",
+        help="update an offer's price / Best Offer thresholds",
+    )
+    ou.add_argument("offer_id")
+    ou.add_argument("--price", help="new price value, e.g. 49.00")
+    ou.add_argument("--auto-accept-price",
+                    help="Best Offer auto-accept threshold")
+    ou.add_argument("--auto-decline-price",
+                    help="Best Offer auto-decline threshold")
+    ou.add_argument("--dry-run", action="store_true",
+                    help="print the merged offer payload without sending")
+    ou.set_defaults(func=cmd_offer_update)
+
+    loc = sub.add_parser(
+        "location-create", help="create an inventory location (SETUP step 5)")
+    loc.add_argument("--key", required=True,
+                     help="merchant location key, e.g. home-warehouse")
+    loc.add_argument("--name", required=True, help="location name")
+    loc.add_argument("--address-line1", required=True)
+    loc.add_argument("--address-line2")
+    loc.add_argument("--city", required=True)
+    loc.add_argument("--state", required=True, help="state or province code")
+    loc.add_argument("--postal-code", required=True)
+    loc.add_argument("--country", default="US")
+    loc.add_argument("--phone")
+    loc.add_argument("--dry-run", action="store_true",
+                     help="print the request payload without sending")
+    loc.set_defaults(func=cmd_location_create)
+
+    ca = sub.add_parser(
+        "category-aspects",
+        help="list a category's item specifics and which are required",
+    )
+    ca.add_argument("--category-id", required=True)
+    ca.set_defaults(func=cmd_category_aspects)
+
+    op = sub.add_parser("offer-publish", help="publish an offer (goes LIVE)")
+    op.add_argument("offer_id")
+    op.set_defaults(func=cmd_offer_publish)
+
+    ow = sub.add_parser("offer-withdraw", help="end a live listing")
+    ow.add_argument("offer_id")
+    ow.set_defaults(func=cmd_offer_withdraw)
+
+    cs = sub.add_parser("category-suggest", help="suggest eBay categories")
+    cs.add_argument("--query", required=True)
+    cs.set_defaults(func=cmd_category_suggest)
+
+    iu = sub.add_parser(
+        "image-upload",
+        help="upload a photo to eBay Picture Services (Media API)",
+    )
+    iu.add_argument("file")
+    iu.set_defaults(func=cmd_image_upload)
+
+    lc = sub.add_parser("listing-create", help="create inventory item + offer from JSON")
+    lc.add_argument("--file", required=True)
+    lc.add_argument("--dry-run", action="store_true")
+    lc.add_argument("--publish", action="store_true",
+                    help="publish immediately (goes LIVE)")
+    lc.set_defaults(func=cmd_listing_create)
+
+    for name in ("check", "policies"):
+        sub.choices[name].set_defaults(
+            func=cmd_check if name == "check" else cmd_policies)
+
+    args = p.parse_args()
+    try:
+        args.func(args)
+    except DynamicCredentialError as e:
+        raise SystemExit(f"credential error: {e}")
+
+
+if __name__ == "__main__":
+    main()

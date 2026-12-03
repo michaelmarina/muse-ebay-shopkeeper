@@ -1,0 +1,21 @@
+# Your account values live here. Never commit them.
+connector/bin/config.json
+config.json
+
+# Local state (watch state files, seen-ID lists, check logs)
+*state*.json
+hidden_files/
+
+# Listing drafts and photos are yours, not the package's
+drafts/
+photos/
+*draft*.json
+!setup/draft.example.json
+*.jpg
+*.jpeg
+*.png
+*.webp
+
+# Python noise
+__pycache__/
+*.pyc

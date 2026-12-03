@@ -1,0 +1,7 @@
+id: custom.ebay
+title: eBay seller
+description: 'Manage the user''s eBay selling: verify the connection, list inventory and offers, create listings from JSON drafts, publish or end listings, upload listing photos, and look up categories and selling policies. Use when the user asks about eBay listings, auctions, or their eBay seller account.'
+include_in_prompt: true
+require_auth: false
+availability:
+  confidential_vm: false
